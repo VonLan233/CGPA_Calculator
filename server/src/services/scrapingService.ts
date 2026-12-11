@@ -1,7 +1,14 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
-import type { LetterGrade } from '../shared/types/grade.js';
-import { GRADE_POINT_MAP, ALL_GRADES } from '../shared/types/grade.js';
+import type { GradeStatus, LetterGrade } from '../shared/types/grade.js';
+import {
+  GRADE_POINT_MAP,
+  ALL_GRADES,
+  normalizeCourseCode,
+  normalizeSemesterCode,
+  formatSemesterLabel,
+  isPassFailCourse,
+} from '../shared/types/grade.js';
 
 export class ScrapingError extends Error {
   code: 'AUTH_FAILED' | 'AUTH_EXPIRED' | 'NETWORK_ERROR' | 'TIMEOUT' | 'PARSE_ERROR' | 'NO_DATA';
@@ -21,6 +28,8 @@ interface ScrapedCourse {
   gradePoint: number;
   semester?: string;
   isRetake?: boolean;
+  gradeStatus?: GradeStatus;
+  rawGradeText?: string;
 }
 
 interface SemesterOption {
@@ -46,11 +55,53 @@ export interface CurrentSemesterCourse {
 
 export interface CurrentSemesterResult {
   courses: CurrentSemesterCourse[];
+  currentSemester?: string;
+  currentSemesterLabel?: string;
+  warnings: string[];
+}
+
+export interface AcSyncResult {
+  grades: ScrapedCourse[];
+  semesters: SemesterOption[];
+  currentSemesterCourses: CurrentSemesterCourse[];
+  currentSemester?: string;
+  currentSemesterLabel?: string;
   warnings: string[];
 }
 
 function isLetterGrade(value: string): value is LetterGrade {
   return ALL_GRADES.includes(value as LetterGrade);
+}
+
+/**
+ * 识别 XMUM 教务系统中不计入 CGPA 的特殊成绩（Pass/Fail、Exempt、Credit Transfer）
+ */
+function detectNonGpaStatus(
+  normalizedGrade: string,
+  regType = '',
+  courseMeta?: { courseName?: string; courseCode?: string }
+): { status: GradeStatus; label: string } | null {
+  if (/^(CT|TR|T|TRANSFER|CREDITTRANSFER|转学分)$/i.test(normalizedGrade)) {
+    return { status: 'credit_transfer', label: normalizedGrade || 'CT' };
+  }
+  if (/^(EX|EXEMPT|EXEMPTED|免修)$/i.test(normalizedGrade)) {
+    return { status: 'exempt', label: normalizedGrade || 'EX' };
+  }
+  if (/^(P|PASS|S|SATISFACTORY|PASSED|通过)$/i.test(normalizedGrade)) {
+    // 若注册类型为转学分，则归为 credit_transfer
+    if (/transfer|转学分/i.test(regType)) {
+      return { status: 'credit_transfer', label: 'CT' };
+    }
+    return { status: 'pass_fail', label: normalizedGrade || 'P' };
+  }
+  if (/^(NP|U|UNSATISFACTORY|NOPASS|FAIL|不通过)$/i.test(normalizedGrade)) {
+    return { status: 'pass_fail', label: normalizedGrade || 'NP' };
+  }
+  // 已知通过制课程（如 Industrial Training and Practicum / MPU4.1）若返回 F，仍属于通过制不通过，不计入 CGPA
+  if (normalizedGrade === 'F' && courseMeta && isPassFailCourse(courseMeta)) {
+    return { status: 'pass_fail', label: 'F' };
+  }
+  return null;
 }
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -246,7 +297,7 @@ export class ScrapingService {
     const seen = new Map<string, number>();
     const deduped: ScrapedCourse[] = [];
     for (const course of allCourses) {
-      const key = course.courseCode.replace(/\*$/, ''); // strip trailing * for matching
+      const key = normalizeCourseCode(course.courseCode);
       if (!key) {
         deduped.push(course);
         continue;
@@ -327,13 +378,70 @@ export class ScrapingService {
     }
 
     const $ = cheerio.load(html);
+    const { currentSemester, currentSemesterLabel } = this.extractCurrentSemesterMeta($);
     const courses = this.parseCurrentSemesterTable($, warnings);
 
     if (courses.length === 0) {
       throw new ScrapingError('未找到本学期课程数据', 'NO_DATA');
     }
 
-    return { courses, warnings };
+    return { courses, currentSemester, currentSemesterLabel, warnings };
+  }
+
+  /**
+   * 尝试从 Wdkc（我的课程）页面中提取当前活跃学期编号（标准化 YYYYMM）及展示文本
+   */
+  private extractCurrentSemesterMeta($: ReturnType<typeof cheerio.load>): {
+    currentSemester?: string;
+    currentSemesterLabel?: string;
+  } {
+    // 1) 检查页面内学期下拉框选中项
+    const selectedOpt =
+      $('#tm_id option:selected').first().length > 0
+        ? $('#tm_id option:selected').first()
+        : $('select[name="tm_id"] option:selected').first();
+
+    if (selectedOpt.length > 0) {
+      const rawVal = selectedOpt.attr('value') || '';
+      const rawText = selectedOpt.text().trim();
+      const norm = normalizeSemesterCode(rawVal) || normalizeSemesterCode(rawText);
+      if (norm) {
+        return {
+          currentSemester: norm,
+          currentSemesterLabel: rawText || formatSemesterLabel(norm),
+        };
+      }
+    }
+
+    // 2) 检查隐藏域
+    const hiddenVal = $('input[name="tm_id"]').first().attr('value');
+    if (hiddenVal) {
+      const norm = normalizeSemesterCode(hiddenVal);
+      if (norm) {
+        return {
+          currentSemester: norm,
+          currentSemesterLabel: formatSemesterLabel(norm),
+        };
+      }
+    }
+
+    // 3) 检查页面标题 / 面包屑 / 提示文案里的学期（如 "2026/09"、"2026-09"、"202609"）
+    const headerCandidates = [
+      $('h1, h2, h3, h4, .page-header, .panel-title, .box-title, caption').text(),
+      $('.breadcrumb, .alert, .search-bar, form').first().text(),
+    ];
+    for (const text of headerCandidates) {
+      const match = text.match(/\b(20\d{2})[/\-]?(02|04|09|0[1-9]|1[0-2])\b/);
+      if (match) {
+        const norm = `${match[1]}${match[2]}`;
+        return {
+          currentSemester: norm,
+          currentSemesterLabel: formatSemesterLabel(norm),
+        };
+      }
+    }
+
+    return {};
   }
 
   /**
@@ -375,6 +483,7 @@ export class ScrapingService {
 
       // Strip trailing * (means selective major course — informational only)
       const courseCode = rawCode.replace(/\*+$/, '').trim();
+      const dedupKey = normalizeCourseCode(courseCode) || courseCode;
 
       // Clean course name: drop component markers like "(CST Lab)", "(CST Lecture)",
       // bare faculty tags like "(CST)", and group markers like "(Group 2)"
@@ -388,7 +497,7 @@ export class ScrapingService {
       if (!courseName) return;
 
       // Dedup: same courseCode = same course (Lab + Lecture share credit count)
-      const existing = byKey.get(courseCode);
+      const existing = byKey.get(dedupKey);
       if (existing) {
         // Sanity check: credits should match. If they don't, keep the larger one.
         if (existing.credits !== credits) {
@@ -400,10 +509,136 @@ export class ScrapingService {
         return;
       }
 
-      byKey.set(courseCode, { courseCode, courseName, credits });
+      byKey.set(dedupKey, { courseCode, courseName, credits });
     });
 
     return Array.from(byKey.values());
+  }
+
+  /**
+   * 联合同步：单次登录，同时拉取历史成绩与本学期已选课程。
+   * 某一项无数据时（如假期未选课，或新生尚无成绩）会优雅降级为警告而非整次失败。
+   */
+  async loginAndSyncAll(params: {
+    username: string;
+    password: string;
+    semesterId?: string;
+    includeGrades?: boolean;
+    includeCurrentSemester?: boolean;
+  }): Promise<AcSyncResult> {
+    const includeGrades = params.includeGrades !== false;
+    const includeCurrentSemester = params.includeCurrentSemester !== false;
+    const semesterId = params.semesterId || 'all';
+
+    const sessionCookie = await this.login(params.username, params.password);
+    const warnings: string[] = [];
+
+    let grades: ScrapedCourse[] = [];
+    let semesters: SemesterOption[] = [];
+    let currentSemesterCourses: CurrentSemesterCourse[] = [];
+    let currentSemester: string | undefined;
+    let currentSemesterLabel: string | undefined;
+
+    let gradesError: ScrapingError | null = null;
+    let currentError: ScrapingError | null = null;
+
+    if (includeGrades) {
+      try {
+        const gradeRes =
+          semesterId === 'all'
+            ? await this.scrapeAllGrades(sessionCookie)
+            : await this.scrapeGrades({ sessionCookie, semesterId });
+        grades = gradeRes.courses;
+        semesters = gradeRes.semesters;
+        warnings.push(...gradeRes.warnings);
+      } catch (err) {
+        if (err instanceof ScrapingError) {
+          if (err.code === 'AUTH_FAILED' || err.code === 'AUTH_EXPIRED') throw err;
+          gradesError = err;
+        } else {
+          gradesError = new ScrapingError(
+            err instanceof Error ? err.message : '成绩抓取失败',
+            'NETWORK_ERROR'
+          );
+        }
+      }
+    }
+
+    if (includeCurrentSemester) {
+      try {
+        const curRes = await this.scrapeCurrentSemester(sessionCookie);
+        currentSemesterCourses = curRes.courses;
+        currentSemester = curRes.currentSemester;
+        currentSemesterLabel = curRes.currentSemesterLabel;
+        warnings.push(...curRes.warnings);
+      } catch (err) {
+        if (err instanceof ScrapingError) {
+          if (err.code === 'AUTH_FAILED' || err.code === 'AUTH_EXPIRED') throw err;
+          currentError = err;
+        } else {
+          currentError = new ScrapingError(
+            err instanceof Error ? err.message : '本学期课程抓取失败',
+            'NETWORK_ERROR'
+          );
+        }
+      }
+    }
+
+    // 两项全失败时抛出主错误
+    if (
+      (includeGrades && grades.length === 0 && gradesError) &&
+      (!includeCurrentSemester || (currentSemesterCourses.length === 0 && currentError))
+    ) {
+      throw gradesError;
+    }
+    if (
+      !includeGrades &&
+      includeCurrentSemester &&
+      currentSemesterCourses.length === 0 &&
+      currentError
+    ) {
+      throw currentError;
+    }
+
+    if (gradesError) {
+      warnings.push(`历史成绩未获取到（${gradesError.message}）`);
+    }
+    if (currentError) {
+      warnings.push(`本学期课程未获取到（${currentError.message}），仅同步了历史成绩`);
+    }
+
+    // 若 Wdkc 页面未能直接提取当前学期，尝试从学期列表推算（通常是最新学期或下一学期）
+    if (!currentSemester && semesters.length > 0) {
+      const topSem = semesters[0];
+      const norm = normalizeSemesterCode(topSem.value) || normalizeSemesterCode(topSem.label);
+      if (norm) {
+        // 如果本学期课程代码大多尚未出现在最新已出成绩的学期中，标记该最新下拉学期或保持空
+        const gradedInTop = new Set(
+          grades
+            .filter((g) => normalizeSemesterCode(g.semester) === norm)
+            .map((g) => normalizeCourseCode(g.courseCode))
+        );
+        const curCodes = currentSemesterCourses.map((c) => normalizeCourseCode(c.courseCode));
+        const overlapCount = curCodes.filter((c) => gradedInTop.has(c)).length;
+        if (curCodes.length > 0 && overlapCount === 0) {
+          // 当前在修课还没出成绩，说明当前学期比成绩单最新学期更新（若下拉列表首项即为当前学期则直接用）
+          const hasAnyGradeInTop = gradedInTop.size > 0;
+          if (!hasAnyGradeInTop) {
+            currentSemester = norm;
+            currentSemesterLabel = topSem.label || formatSemesterLabel(norm);
+          }
+        }
+      }
+    }
+
+    return {
+      grades,
+      semesters,
+      currentSemesterCourses,
+      currentSemester,
+      currentSemesterLabel,
+      warnings,
+    };
   }
 
   /**
@@ -469,7 +704,7 @@ export class ScrapingService {
       const firstCellColspan = cells.first().attr('colspan');
       if (firstCellColspan) return;
 
-      const courseCode = cells.eq(1).text().trim();
+      const courseCode = cells.eq(1).text().trim().replace(/\*+$/, '').trim();
       const courseName = cells.eq(2).text().trim();
       const creditsText = cells.eq(3).text().trim();
       const gradeText = cells.eq(4).text().trim();
@@ -488,6 +723,23 @@ export class ScrapingService {
       // 厦大马来西亚分校无 A+ 制，若门户返回 A+ 统一按 A 处理
       if (normalizedGrade === 'A+') normalizedGrade = 'A';
 
+      const nonGpa = detectNonGpaStatus(normalizedGrade, regType, {
+        courseName,
+        courseCode,
+      });
+      if (nonGpa) {
+        courses.push({
+          courseCode,
+          courseName,
+          credits,
+          letterGrade: 'A',
+          gradePoint: 0,
+          gradeStatus: nonGpa.status,
+          rawGradeText: gradeText.trim() || nonGpa.label,
+        });
+        return;
+      }
+
       if (!isLetterGrade(normalizedGrade)) {
         warnings.push(`跳过课程 "${courseName}": 无法识别成绩 "${gradeText}"`);
         return;
@@ -502,6 +754,7 @@ export class ScrapingService {
         letterGrade: normalizedGrade,
         gradePoint: GRADE_POINT_MAP[normalizedGrade],
         isRetake,
+        gradeStatus: 'graded',
       });
     });
 
@@ -569,17 +822,36 @@ export class ScrapingService {
       // 厦大马来西亚分校无 A+ 制，若门户返回 A+ 统一按 A 处理
       if (normalizedGrade === 'A+') normalizedGrade = 'A';
 
+      const cleanCode = courseCode.replace(/\*+$/, '').trim();
+      const nonGpa = detectNonGpaStatus(normalizedGrade, '', {
+        courseName,
+        courseCode: cleanCode,
+      });
+      if (nonGpa) {
+        courses.push({
+          courseCode: cleanCode,
+          courseName,
+          credits,
+          letterGrade: 'A',
+          gradePoint: 0,
+          gradeStatus: nonGpa.status,
+          rawGradeText: gradeText.trim() || nonGpa.label,
+        });
+        return;
+      }
+
       if (!isLetterGrade(normalizedGrade)) {
         warnings.push(`跳过课程 "${courseName}": 无法识别成绩 "${gradeText}"`);
         return;
       }
 
       courses.push({
-        courseCode,
+        courseCode: courseCode.replace(/\*+$/, '').trim(),
         courseName,
         credits,
         letterGrade: normalizedGrade,
         gradePoint: GRADE_POINT_MAP[normalizedGrade],
+        gradeStatus: 'graded',
       });
     });
 

@@ -1,4 +1,15 @@
-import { Grade, LetterGrade, FutureCourse, CoursePlanSuggestion, PlanningScenario, GRADE_POINT_MAP } from '../shared/types/grade.js';
+import {
+  Grade,
+  LetterGrade,
+  FutureCourse,
+  CoursePlanSuggestion,
+  PlanningScenario,
+  GRADE_POINT_MAP,
+  normalizeLetterGrade,
+  normalizeCourseCode,
+  isGradeCountedInCGPA,
+  isPassFailCourse,
+} from '../shared/types/grade.js';
 import { calculateCGPA, gradePointToLetter } from '../shared/utils/cgpaCalculator.js';
 
 interface FuturePlanningResult {
@@ -8,6 +19,19 @@ interface FuturePlanningResult {
   reachableByRetakesAlone?: boolean;
   suggestedDistribution: CoursePlanSuggestion[];
   scenarios: PlanningScenario[];
+}
+
+/**
+ * 安全获取一条 Grade 的绩点。
+ * - gradePoint 缺失或 NaN 时，回退到 normalizeLetterGrade(letter) + GRADE_POINT_MAP
+ * - 与 calculateCGPA / getEffectiveGrades 的 resolver 等价
+ */
+function safeGradePoint(grade: Grade): number {
+  if (grade.gradePoint != null && !Number.isNaN(grade.gradePoint)) {
+    return grade.gradePoint;
+  }
+  const letter = normalizeLetterGrade(grade.letterGrade);
+  return GRADE_POINT_MAP[letter];
 }
 
 export class FuturePlanningService {
@@ -22,15 +46,24 @@ export class FuturePlanningService {
     currentGrades: Grade[]
   ): Grade | undefined {
     if (!course.isRetake) return undefined;
+    // 转学分/免修课选择重修拿绩点时，原记录不计入 CGPA 分母，按新增计绩点学分计算
+    if (course.isTransferRetake) return undefined;
+
     if (course.originalGradeId) {
       const byId = currentGrades.find(g => g.id === course.originalGradeId);
-      if (byId) return byId;
+      if (byId) {
+        return isGradeCountedInCGPA(byId) ? byId : undefined;
+      }
     }
     if (course.courseCode) {
-      const matches = currentGrades.filter(g => g.courseCode === course.courseCode);
+      const targetCode = normalizeCourseCode(course.courseCode);
+      const matches = currentGrades.filter(
+        g => g.courseCode && normalizeCourseCode(g.courseCode) === targetCode && isGradeCountedInCGPA(g)
+      );
       if (matches.length === 0) return undefined;
+      // 用 safeGradePoint 兜底 NaN/缺失，避免 reduce 选错或传播 NaN
       return matches.reduce((best, cur) =>
-        cur.gradePoint > best.gradePoint ? cur : best
+        safeGradePoint(cur) > safeGradePoint(best) ? cur : best
       );
     }
     return undefined;
@@ -53,6 +86,12 @@ export class FuturePlanningService {
   }): FuturePlanningResult {
     const { currentGrades, targetCGPA, futureCourses } = params;
 
+    // 过滤已取消选中项与通过制课程（如 Industrial Training and Practicum / MPU4.1）：
+    // 通过制课程仅区分通过/不通过，不参与 CGPA 分子/分母与绩点分配
+    const gpaCourses = futureCourses.filter(
+      (c) => !c.excluded && !isPassFailCourse(c)
+    );
+
     // 当前成绩汇总
     const currentResult = calculateCGPA(currentGrades);
     const currentCredits = currentResult.totalCredits;
@@ -62,7 +101,7 @@ export class FuturePlanningService {
     // 与 simulateFutureCGPA 的降级逻辑保持一致
     const retakeCourses: { course: FutureCourse; orig: Grade }[] = [];
     const newCourses: FutureCourse[] = [];
-    for (const c of futureCourses) {
+    for (const c of gpaCourses) {
       if (c.isRetake) {
         const orig = this.findOriginalGrade(c, currentGrades);
         if (orig) {
@@ -90,7 +129,7 @@ export class FuturePlanningService {
         );
       }
       const newBest = orig.credits * 4.0;
-      const oldPoints = orig.credits * orig.gradePoint;
+      const oldPoints = orig.credits * safeGradePoint(orig);
       bestRetakeDelta += Math.max(0, newBest - oldPoints);
     }
 
@@ -130,18 +169,17 @@ export class FuturePlanningService {
       isAchievable = currentCGPA >= targetCGPA;
     }
 
-    // 生成成绩分配建议
-    const suggestedDistribution = this.generateDistribution(
-      futureCourses,
-      requiredAverageGPA
-    );
+    // 生成成绩分配建议（仅针对计绩点课程）
+    const suggestedDistribution =
+      gpaCourses.length > 0
+        ? this.generateDistribution(gpaCourses, requiredAverageGPA)
+        : [];
 
-    // 生成多种场景
-    const scenarios = this.generateScenarios(
-      currentGrades,
-      futureCourses,
-      targetCGPA
-    );
+    // 生成多种场景（仅针对计绩点课程）
+    const scenarios =
+      gpaCourses.length > 0
+        ? this.generateScenarios(currentGrades, gpaCourses, targetCGPA)
+        : [];
 
     return {
       isAchievable,
@@ -215,6 +253,9 @@ export class FuturePlanningService {
   /**
    * 根据「未来课程需要的平均绩点」给每门课分配一个建议成绩
    * （内部 helper：generateDistribution 关心建议元数据，这里只输出 letter grade map）
+   *
+   * 注意：返回 map 以 FutureCourse.id 为 key，避免同名课覆盖。
+   * 前端读取约定见 PlanningScenario.gradeDistribution 注释。
    */
   private buildGradeDistribution(
     courses: FutureCourse[],
@@ -228,7 +269,7 @@ export class FuturePlanningService {
       else if (difficulty === 'hard') gp = Math.max(2.0, requiredAvgGPA - 0.3);
       else gp = requiredAvgGPA;
       gp = Math.min(4.0, Math.max(0, gp));
-      result[course.courseName] = gradePointToLetter(gp);
+      result[course.id] = gradePointToLetter(gp);
     }
     return result;
   }
@@ -289,7 +330,7 @@ export class FuturePlanningService {
         );
       }
       const newBest = orig.credits * 4.0;
-      const oldPoints = orig.credits * orig.gradePoint;
+      const oldPoints = orig.credits * safeGradePoint(orig);
       bestRetakeDelta += Math.max(0, newBest - oldPoints);
     }
 
@@ -319,7 +360,7 @@ export class FuturePlanningService {
 
     // ── 场景1：冲刺目标（全 A）
     const sprintDist: Record<string, LetterGrade> = {};
-    futureCourses.forEach((c) => { sprintDist[c.courseName] = 'A'; });
+    futureCourses.forEach((c) => { sprintDist[c.id] = 'A'; });
     scenarios.push({
       name: '冲刺目标',
       description: '所有新课程都拿 A',
@@ -333,7 +374,7 @@ export class FuturePlanningService {
     const balancedGrades: LetterGrade[] = ['A', 'A-', 'B+'];
     const balancedDist: Record<string, LetterGrade> = {};
     futureCourses.forEach((c, i) => {
-      balancedDist[c.courseName] = balancedGrades[i % 3];
+      balancedDist[c.id] = balancedGrades[i % 3];
     });
     scenarios.push({
       name: '均衡目标',
@@ -406,7 +447,9 @@ export class FuturePlanningService {
     let totalPoints = currentResult.totalGradePoints;
 
     for (const course of futureCourses) {
-      const grade = distribution[course.courseName];
+      if (course.excluded || isPassFailCourse(course)) continue;
+      // distribution 以 FutureCourse.id 为 key（避免同名课覆盖）
+      const grade = distribution[course.id];
       if (!grade) continue;
       const newGP = GRADE_POINT_MAP[grade];
 
@@ -414,7 +457,7 @@ export class FuturePlanningService {
         const orig = this.findOriginalGrade(course, currentGrades);
         if (orig) {
           // 分母锚定在 orig.credits 上（totalCredits 未变），所以新贡献也按 orig.credits 计算
-          const oldPoints = orig.credits * orig.gradePoint;
+          const oldPoints = orig.credits * safeGradePoint(orig);
           const newPoints = orig.credits * newGP;
           // 选项 B：取较优。新成绩劣于原成绩时不变动
           if (newPoints > oldPoints) {

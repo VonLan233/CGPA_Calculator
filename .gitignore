@@ -22,7 +22,14 @@ Thumbs.db
 .env.*
 
 # Tesseract trained data (large binary files)
-server/*.traineddata
+*.traineddata
+
+# Local test files
+**/__tests__/
+*.test.ts
+*.test.tsx
+*.spec.ts
+*.spec.tsx
 
 # Claude workspace
 .claude/
