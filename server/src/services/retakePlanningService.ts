@@ -1,5 +1,5 @@
 import { Grade, LetterGrade, RetakeRecommendation, GRADE_POINT_MAP, normalizeLetterGrade } from '../shared/types/grade.js';
-import { calculateCGPA, gradePointToLetter } from '../shared/utils/cgpaCalculator.js';
+import { calculateCGPA, getEffectiveGrades, gradePointToLetter } from '../shared/utils/cgpaCalculator.js';
 
 interface RetakeAnalysis {
   isAchievable: boolean;
@@ -37,13 +37,14 @@ export class RetakePlanningService {
       };
     }
 
-    // 找出所有可重修的课程（非 A 的课程）
-    // 通过 normalizeLetterGrade 把历史/外部输入里的 'A+' 也一并视为 'A'，
-    // 避免它被误纳入可重修候选
-    const retakeCandidates = grades
-      .filter(g => !excludeCourses.includes(g.courseName))
+    // 先按有效计绩点成绩去重（排除已被高分重修覆盖的旧记录、以及 Pass/Fail/转学分/未转入课）
+    const effectiveGrades = getEffectiveGrades(grades);
+
+    // 找出所有可重修的课程（非 A 的有效计绩点课程）
+    const retakeCandidates = effectiveGrades
+      .filter(g => !excludeCourses.includes(g.courseName) && !excludeCourses.includes(g.id))
       .filter(g => normalizeLetterGrade(g.letterGrade) !== 'A')
-      .map(g => this.analyzeRetakeImpact(g, grades, targetCGPA));
+      .map(g => this.analyzeRetakeImpact(g, effectiveGrades, targetCGPA));
 
     // 按性价比排序
     const sortedRecommendations = retakeCandidates
@@ -51,7 +52,7 @@ export class RetakePlanningService {
       .slice(0, maxRetakeCourses);
 
     // 检查是否可达成（假设所有可重修课程都拿A）
-    const maxPossibleCGPA = this.calculateMaxPossibleCGPA(grades);
+    const maxPossibleCGPA = this.calculateMaxPossibleCGPA(effectiveGrades);
     const isAchievable = maxPossibleCGPA >= targetCGPA;
 
     return {
@@ -80,7 +81,12 @@ export class RetakePlanningService {
 
     // 计算重修到A后的CGPA提升
     const newGradePointIfA = 4.0;
-    const improvement = (credits * (newGradePointIfA - currentGradePoint)) / totalCredits;
+    const improvement = totalCredits > 0
+      ? (credits * (newGradePointIfA - currentGradePoint)) / totalCredits
+      : 0;
+    const resultingCGPA = totalCredits > 0
+      ? Math.round(((currentResult.totalGradePoints + credits * (newGradePointIfA - currentGradePoint)) / totalCredits) * 100) / 100
+      : currentResult.cgpa;
 
     // 计算达到目标需要的最低等级
     const requiredGradePoint = this.calculateRequiredGradePoint(
@@ -104,12 +110,14 @@ export class RetakePlanningService {
 
     return {
       courseId: course.id,
+      courseCode: course.courseCode,
       courseName: course.courseName,
       credits: course.credits,
       currentGrade: course.letterGrade,
       currentGradePoint: course.gradePoint,
       requiredGrade,
       cgpaImpact: Math.round(improvement * 1000) / 1000,
+      resultingCGPA,
       priorityScore: Math.round(priorityScore),
       difficultyScore,
       reasoning: this.generateReasoning(course, improvement, difficultyScore, credits),
@@ -193,10 +201,10 @@ export class RetakePlanningService {
   ): string {
     const reasons: string[] = [];
 
-    if (improvement > 0.1) {
-      reasons.push(`重修可显著提升CGPA约${(improvement * 100).toFixed(1)}%`);
-    } else if (improvement > 0.05) {
-      reasons.push(`重修可提升CGPA约${(improvement * 100).toFixed(1)}%`);
+    if (improvement >= 0.08) {
+      reasons.push(`重修拿 4.0 可显著提升 CGPA 约 +${improvement.toFixed(2)}`);
+    } else if (improvement >= 0.03) {
+      reasons.push(`重修拿 4.0 可提升 CGPA 约 +${improvement.toFixed(2)}`);
     }
 
     if (credits >= 4) {

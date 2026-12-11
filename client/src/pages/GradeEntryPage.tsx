@@ -1,9 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { ManualEntry } from '../features/grade-entry/components/ManualEntry';
 import { ImageUpload } from '../features/grade-entry/components/ImageUpload';
 import { WebImport } from '../features/grade-entry/components/WebImport';
 import { GradeTable } from '../components/grade/GradeTable';
 import { CGPADisplay } from '../components/grade/CGPADisplay';
+import { GPATrendChart } from '../components/grade/GPATrendChart';
 import { useGradeStore } from '../store/useGradeStore';
 import type { RetakeRecommendation } from '../types/grade';
 import { GRADE_POINT_MAP } from '../types/grade';
@@ -18,26 +19,14 @@ const tabs: { key: EntryMode; label: string; icon: string }[] = [
 
 export function GradeEntryPage() {
   const [entryMode, setEntryMode] = useState<EntryMode>('web');
-  const { clearAllGrades, grades, targetCGPA, setTargetCGPA, cgpaResult } = useGradeStore();
+  const { clearAllGrades, grades, targetCGPA, setTargetCGPA, cgpaResult, hasSyncedInSession } = useGradeStore();
 
   // Retake recommendation state
   const [recommendations, setRecommendations] = useState<RetakeRecommendation[]>([]);
   const [isRetakeLoading, setIsRetakeLoading] = useState(false);
   const [retakeAchievable, setRetakeAchievable] = useState(true);
 
-  // Fetch retake recommendations whenever grades or target changes
-  useEffect(() => {
-    if (grades.length === 0) {
-      setRecommendations([]);
-      return;
-    }
-    const timer = setTimeout(() => {
-      fetchRetake();
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [grades, targetCGPA]);
-
-  const fetchRetake = async () => {
+  const fetchRetake = useCallback(async () => {
     setIsRetakeLoading(true);
     try {
       const res = await fetch(`${import.meta.env.VITE_API_BASE_URL || ''}/api/v1/planning/retake`, {
@@ -53,7 +42,19 @@ export function GradeEntryPage() {
       }
     } catch { /* ignore */ }
     finally { setIsRetakeLoading(false); }
-  };
+  }, [grades, targetCGPA]);
+
+  // Fetch retake recommendations whenever grades or target changes
+  useEffect(() => {
+    if (grades.length === 0) {
+      setRecommendations([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      fetchRetake();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [grades.length, fetchRetake]);
 
   return (
     <div className="space-y-6">
@@ -73,8 +74,9 @@ export function GradeEntryPage() {
         )}
       </div>
 
-      {/* CGPA card */}
+      {/* CGPA card + GPA trend chart */}
       <CGPADisplay />
+      <GPATrendChart />
 
       {/* Entry card */}
       <div className="rounded-2xl bg-white border border-gray-200 shadow-sm overflow-hidden">
@@ -96,6 +98,11 @@ export function GradeEntryPage() {
                   <path strokeLinecap="round" strokeLinejoin="round" d={tab.icon} />
                 </svg>
                 {tab.label}
+                {tab.key === 'web' && hasSyncedInSession && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-600">
+                    已同步
+                  </span>
+                )}
               </button>
             );
           })}
@@ -183,7 +190,7 @@ export function GradeEntryPage() {
                             </p>
                             <div className="flex items-center gap-2 mt-1.5">
                               <span className="text-xs font-semibold text-emerald-600">
-                                +{(rec.cgpaImpact * 100).toFixed(1)}%
+                                +{rec.cgpaImpact.toFixed(2)} CGPA
                               </span>
                               <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                                 rec.difficultyScore <= 2 ? 'bg-emerald-50 text-emerald-600' :
