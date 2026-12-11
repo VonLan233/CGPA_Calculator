@@ -114,4 +114,63 @@ router.post('/current-semester', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * POST /api/v1/scrape/sync
+ * 单次登录教务系统，联合同步历史成绩与本学期已选课程
+ */
+router.post('/sync', async (req: Request, res: Response) => {
+  try {
+    const {
+      username,
+      password,
+      semesterId = 'all',
+      includeGrades = true,
+      includeCurrentSemester = true,
+    } = req.body;
+
+    if (!username || !password) {
+      res.status(400).json({
+        success: false,
+        error: '请输入学号和密码',
+      });
+      return;
+    }
+
+    const result = await scrapingService.loginAndSyncAll({
+      username,
+      password,
+      semesterId,
+      includeGrades,
+      includeCurrentSemester,
+    });
+
+    res.json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    if (error instanceof ScrapingError) {
+      const statusMap: Record<ScrapingError['code'], number> = {
+        AUTH_FAILED: 401,
+        AUTH_EXPIRED: 401,
+        NETWORK_ERROR: 502,
+        TIMEOUT: 504,
+        PARSE_ERROR: 422,
+        NO_DATA: 404,
+      };
+      res.status(statusMap[error.code]).json({
+        success: false,
+        error: error.message,
+        code: error.code,
+      });
+      return;
+    }
+
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : '教务系统同步失败',
+    });
+  }
+});
+
 export default router;

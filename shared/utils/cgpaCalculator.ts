@@ -1,4 +1,12 @@
-import { Grade, CGPAResult, LetterGrade, GRADE_POINT_MAP, normalizeLetterGrade } from '../types/grade.js';
+import {
+  Grade,
+  CGPAResult,
+  LetterGrade,
+  GRADE_POINT_MAP,
+  normalizeLetterGrade,
+  normalizeCourseCode,
+  isGradeCountedInCGPA,
+} from '../types/grade.js';
 
 /**
  * 创建空的成绩分布对象
@@ -25,17 +33,15 @@ function resolveGradePoint(grade: Grade): number {
 }
 
 /**
- * 获取有效成绩（处理重修覆盖）
+ * 获取有效计绩点成绩（排除 Pass/Fail、免修、转学分、原专业未转入课程，并处理重修取较优）
  * 选项 B：同一课程多次修读时取较优绩点，重修不会拉低原成绩
- *
- * 注意：直接比较 grade.gradePoint 在 NaN/undefined 时会返回 false，
- * 可能导致选错有效记录。这里用 resolveGradePoint 兜底。
  */
-function getEffectiveGrades(grades: Grade[]): Grade[] {
+export function getEffectiveGrades(grades: Grade[]): Grade[] {
   const courseMap = new Map<string, Grade>();
 
   for (const grade of grades) {
-    const key = grade.courseCode || grade.courseName;
+    if (!isGradeCountedInCGPA(grade)) continue;
+    const key = normalizeCourseCode(grade.courseCode) || grade.courseName.trim().toLowerCase();
     const existing = courseMap.get(key);
     if (!existing || resolveGradePoint(grade) > resolveGradePoint(existing)) {
       courseMap.set(key, grade);
