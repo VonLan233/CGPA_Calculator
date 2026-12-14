@@ -5,6 +5,7 @@ import gradeRoutes from './routes/gradeRoutes.js';
 import ocrRoutes, { ocrService } from './routes/ocrRoutes.js';
 import planningRoutes from './routes/planningRoutes.js';
 import scrapingRoutes from './routes/scrapingRoutes.js';
+import studyPlanRoutes, { studyPlanParserService } from './routes/studyPlanRoutes.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -15,13 +16,14 @@ app.use(cors({
   origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
   credentials: true
 }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 // Routes
 app.use('/api/v1/grades', gradeRoutes);
 app.use('/api/v1/ocr', ocrRoutes);
 app.use('/api/v1/planning', planningRoutes);
 app.use('/api/v1/scrape', scrapingRoutes);
+app.use('/api/v1/study-plan', studyPlanRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -44,6 +46,7 @@ const server = app.listen(PORT, () => {
 process.on('SIGTERM', async () => {
   console.log('SIGTERM received, shutting down gracefully...');
   await ocrService.terminate();
+  await studyPlanParserService.terminate();
   server.close(() => {
     process.exit(0);
   });
